@@ -45,7 +45,7 @@ import {
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { createPortal } from "react-dom";
-import { ChangeEvent, CSSProperties, FormEvent, MouseEvent as ReactMouseEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, CSSProperties, FormEvent, MouseEvent as ReactMouseEvent, type Dispatch, type SetStateAction, useEffect, useMemo, useRef, useState } from "react";
 import maplibregl, { type LngLatLike, type Map as MapLibreMap, type Marker as MapLibreMarker, type Popup as MapLibrePopup, type StyleSpecification } from "maplibre-gl";
 import {
   ApiError,
@@ -823,6 +823,7 @@ export default function Home() {
   const [siteError, setSiteError] = useState("");
   const [deviceError, setDeviceError] = useState("");
   const [workOrderError, setWorkOrderError] = useState("");
+  const [workOrderReportNotice, setWorkOrderReportNotice] = useState("");
   const [agendaError, setAgendaError] = useState("");
   const [meetingError, setMeetingError] = useState("");
   const [quoteError, setQuoteError] = useState("");
@@ -2369,12 +2370,14 @@ export default function Home() {
       reportPhotos: workOrder.reportPhotos ?? [],
     });
     setWorkOrderError("");
+    setWorkOrderReportNotice("");
   }
 
   function cancelWorkOrderEdit() {
     setEditingWorkOrderId(null);
     setWorkOrderForm({ ...emptyWorkOrderForm, customerId: selectedCustomerId ?? "" });
     setWorkOrderError("");
+    setWorkOrderReportNotice("");
   }
 
   async function saveWorkOrder(event: FormEvent<HTMLFormElement>) {
@@ -2383,8 +2386,11 @@ export default function Home() {
       return;
     }
 
+    const submitter = (event.nativeEvent as SubmitEvent).submitter;
+    const reportOnly = Boolean(editingWorkOrderId && submitter?.getAttribute("value") === "report");
+    setWorkOrderReportNotice("");
     const customerId = workOrderForm.customerId || selectedCustomerId || "";
-    if (!customerId || !workOrderForm.title.trim()) {
+    if (!reportOnly && (!customerId || !workOrderForm.title.trim())) {
       setWorkOrderError("Selecciona un cliente y escribe el titulo del trabajo");
       return;
     }
@@ -2393,6 +2399,38 @@ export default function Home() {
     setWorkOrderError("");
     try {
       const payload = cleanWorkOrderPayload({ ...workOrderForm, customerId });
+      const reportText = {
+        reportBeforeNotes: payload.reportBeforeNotes ?? "",
+        reportAfterNotes: payload.reportAfterNotes ?? "",
+        reportTasks: payload.reportTasks ?? "",
+        reportTests: payload.reportTests ?? "",
+        reportRecommendations: payload.reportRecommendations ?? "",
+      };
+      if (reportOnly && editingWorkOrderId) {
+        const previousPhotos = workOrders.find((order) => order.id === editingWorkOrderId)?.reportPhotos ?? [];
+        const photos = payload.reportPhotos ?? [];
+        const photosChanged = photos.length !== previousPhotos.length ||
+          photos.some((photo, index) => photo !== previousPhotos[index]);
+        const savedOrder = await apiRequest<WorkOrder>(`/api/work-orders/${editingWorkOrderId}`, {
+          token,
+          method: "PATCH",
+          body: JSON.stringify({
+            reportType: payload.reportType,
+            ...reportText,
+            reportPhotos: photosChanged ? photos : undefined,
+          }),
+        });
+        if (
+          savedOrder.reportType !== payload.reportType ||
+          Object.entries(reportText).some(([key, value]) => (savedOrder[key as keyof typeof reportText] ?? "") !== value) ||
+          (photosChanged && (savedOrder.reportPhotos ?? []).length !== photos.length)
+        ) {
+          throw new Error("El servidor no confirmo los datos del informe. El formulario conserva lo que escribiste.");
+        }
+        setWorkOrders((orders) => orders.map((order) => order.id === savedOrder.id ? savedOrder : order));
+        setWorkOrderReportNotice("Informe guardado. Podes verlo en el detalle de la orden.");
+        return;
+      }
       payload.reportPhotos = await compressWorkOrderReportPhotos(payload.reportPhotos ?? []);
       if (payload.status === "COMPLETED") {
         payload.completedAt = payload.completedAt || new Date().toISOString();
@@ -2408,7 +2446,8 @@ export default function Home() {
       await Promise.all([loadWorkOrders(token), loadAgenda(token), loadCustomers(token), loadSummary(token)]);
     } catch (error) {
       setWorkOrderError(
-        `${editingWorkOrderId ? "No se pudo actualizar" : "No se pudo guardar"} el trabajo: ${getErrorMessage(error)}`,
+        reportOnly ? `No se pudo guardar el informe: ${getErrorMessage(error)}` :
+          `${editingWorkOrderId ? "No se pudo actualizar" : "No se pudo guardar"} el trabajo: ${getErrorMessage(error)}`,
       );
     } finally {
       setWorkOrdersLoading(false);
@@ -4114,6 +4153,7 @@ export default function Home() {
             selectedCustomerId={selectedCustomerId}
             sites={sites}
             workOrderError={workOrderError}
+            workOrderReportNotice={workOrderReportNotice}
             workOrderForm={workOrderForm}
             workOrderStats={workOrderStats}
             workOrders={workOrders}
@@ -8545,6 +8585,7 @@ function WorkOrdersView({
   selectedCustomerId,
   sites,
   workOrderError,
+  workOrderReportNotice,
   workOrderForm,
   workOrderStats,
   workOrders,
@@ -8575,6 +8616,7 @@ function WorkOrdersView({
   selectedCustomerId: string | null;
   sites: CustomerSite[];
   workOrderError: string;
+  workOrderReportNotice: string;
   workOrderForm: WorkOrderPayload;
   workOrderStats: Array<{ label: string; value: number }>;
   workOrders: WorkOrder[];
@@ -8585,7 +8627,7 @@ function WorkOrdersView({
   onReturnMaterial: (workOrderId: string, itemId: string, quantity: number) => Promise<void>;
   onCancelEdit: () => void;
   onEditWorkOrder: (workOrder: WorkOrder) => void;
-  onFormChange: (form: WorkOrderPayload) => void;
+  onFormChange: Dispatch<SetStateAction<WorkOrderPayload>>;
   onRefresh: () => void;
   onRemoveMaterial: (movementIds: string | string[]) => Promise<void>;
   onSave: (event: FormEvent<HTMLFormElement>) => void;
@@ -8600,6 +8642,11 @@ function WorkOrdersView({
 }) {
   const [materialForms, setMaterialForms] = useState<Record<string, { query: string; itemId: string; quantity: number; open: boolean; installAsDevice: boolean }>>({});
   const [selectedWorkOrderId, setSelectedWorkOrderId] = useState<string | null>(null);
+  const [pendingPhotoBatches, setPendingPhotoBatches] = useState(0);
+  const photoSession = useRef(0);
+  useEffect(() => {
+    return () => { photoSession.current += 1; };
+  }, [editingWorkOrderId]);
   const selectedWorkOrder = workOrders.find((workOrder) => workOrder.id === selectedWorkOrderId) ?? null;
 
   function materialForm(workOrderId: string) {
@@ -8651,13 +8698,25 @@ function WorkOrdersView({
       window.alert("Solo se agregan imagenes de hasta 5 MB.");
     }
 
-    Promise.all(validFiles.map((file) => readCompressedReportPhoto(file, stage))).then((photos) => {
-      onFormChange({
-        ...workOrderForm,
-        reportPhotos: [...(workOrderForm.reportPhotos ?? []), ...photos.filter((photo) => photo.dataUrl)],
-      });
-    });
     event.target.value = "";
+    if (!validFiles.length) return;
+    const session = photoSession.current;
+    setPendingPhotoBatches((pending) => pending + 1);
+    void Promise.all(validFiles.map((file) => readCompressedReportPhoto(file, stage)))
+      .then((photos) => {
+        if (session !== photoSession.current) return;
+        onFormChange((current) => ({
+          ...current,
+          reportPhotos: [
+            ...(current.reportPhotos ?? []),
+            ...photos.filter((photo) => photo.dataUrl && (photo.stage !== "BEFORE" || current.reportType !== "NEW_INSTALLATION")),
+          ],
+        }));
+      })
+      .catch(() => {
+        if (session === photoSession.current) window.alert("No se pudieron procesar las fotos seleccionadas.");
+      })
+      .finally(() => setPendingPhotoBatches((pending) => pending - 1));
   }
 
   function removeReportPhoto(photoId?: string) {
@@ -8891,16 +8950,23 @@ function WorkOrdersView({
             </div>
             <div className="reportInlineActions">
               <span>Estos datos quedan guardados dentro de la orden y salen en el informe al cliente.</span>
-              <button type="submit" className="secondaryButton" disabled={loading}>
+              <button type="submit" value="report" formNoValidate={Boolean(editingWorkOrderId)} className="secondaryButton" disabled={loading || pendingPhotoBatches > 0}>
                 <Save size={16} />
                 Guardar informe
               </button>
+              {workOrderReportNotice && editingWorkOrderId ? (
+                <button type="button" className="secondaryButton" onClick={() => setSelectedWorkOrderId(editingWorkOrderId)}>
+                  Ver informe
+                </button>
+              ) : null}
             </div>
+            {pendingPhotoBatches > 0 ? <p role="status">Procesando fotos…</p> : null}
+            {workOrderReportNotice ? <p role="status">{workOrderReportNotice}</p> : null}
           </section>
 
           {workOrderError ? <p className="formError">{workOrderError}</p> : null}
 
-          <button type="submit" className="primaryButton" disabled={loading}>
+          <button type="submit" className="primaryButton" disabled={loading || pendingPhotoBatches > 0}>
             {editingWorkOrderId ? <Save size={18} /> : <Plus size={18} />}
             {editingWorkOrderId ? "Guardar cambios" : "Crear trabajo"}
           </button>
